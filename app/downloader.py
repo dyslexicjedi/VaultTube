@@ -23,7 +23,11 @@ def get_error_type(error_msg):
         return 'Content Not Found'
     elif ('timeout' in msg_lower or 'connection' in msg_lower or 'network' in msg_lower
           or '429' in msg_lower or 'too many requests' in msg_lower or 'throttl' in msg_lower
-          or 'try again later' in msg_lower):
+          or 'try again later' in msg_lower
+          # YouTube occasionally serves a session whose format list has no
+          # mp4/m4a and no muxed stream; a retry fetches a fresh format list
+          # (providers/youtube.py classifies this wording as transient too)
+          or 'requested format is not available' in msg_lower):
         return 'Network Error'
     elif 'cookie' in msg_lower or 'auth' in msg_lower or '403' in msg_lower:
         return 'Authentication Error'

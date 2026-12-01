@@ -1133,6 +1133,11 @@ def test_error_type_classification():
     assert get_error_type('HTTP Error 429: Too Many Requests') == 'Network Error'
     assert get_error_type('Download throttled by server') == 'Network Error'
     assert get_error_type('Connection reset by peer') == 'Network Error'
+    # YouTube served a format list with nothing the selector chain could match;
+    # transient, so it retries instead of failing on the first attempt
+    assert get_error_type('ERROR: [youtube] abcdefghijk: Requested format is not '
+                          'available. Use --list-formats for a list of available '
+                          'formats') == 'Network Error'
     assert get_error_type('Video not found') == 'Content Not Found'
     assert get_error_type('HTTP Error 403: Forbidden') == 'Authentication Error'
     assert get_error_type('something exploded') == 'Provider Error'
@@ -4184,6 +4189,30 @@ def test_youtube_download_logs_under_youtube_logger(monkeypatch):
     assert 'main' not in names
     # The "Starting Download" debug line is emitted before the attempt
     assert any('Starting Download' in r.getMessage() for r in records)
+
+
+def test_youtube_format_chain_has_generic_fallback(monkeypatch):
+    """The yt-dlp format selector never strands on a session that has no
+    mp4/m4a and no muxed stream: some separate video+audio pair must always
+    be selectable (merged to mp4), matching the any-site provider chain."""
+    import providers.youtube as youtube
+
+    seen = {}
+
+    def _capture(url, ydl_opts, cookies_contents, label=''):
+        seen.update(ydl_opts)
+        raise RuntimeError('stop')
+
+    monkeypatch.setattr(youtube, '_download_attempt', _capture)
+    try:
+        youtube.download_video('https://www.youtube.com/watch?v=abcdefghijk',
+                               cookies='c')
+    except RuntimeError:
+        pass
+
+    assert seen['format'] == (
+        'bestvideo[ext=mp4]+bestaudio[ext=m4a]/bestvideo*+bestaudio/best')
+    assert seen['merge_output_format'] == 'mp4'
 
 
 def test_patreon_scan_logs_under_patreon_logger(client, monkeypatch):

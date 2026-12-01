@@ -609,7 +609,14 @@ def download_video(url, cookies=None):
 
     base_opts = {
         'outtmpl': os.environ['VAULTTUBE_VAULTDIR'] + "/%(channel_id)s/%(id)s.mp4",
-        'format': 'bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best',
+        # mp4/m4a preferred, but fall back to *any* separate video+audio pair
+        # (webm/opus, av1, ...) merged by ffmpeg. YouTube increasingly serves
+        # sessions with no mp4/m4a and no muxed format at all; the old chain
+        # (best[ext=mp4]/best) matched nothing there and the download failed
+        # with "Requested format is not available". Note plain `best` requires
+        # a muxed A+V stream, which modern YouTube listings often omit.
+        'format': 'bestvideo[ext=mp4]+bestaudio[ext=m4a]/bestvideo*+bestaudio/best',
+        'merge_output_format': 'mp4',
         "progress_hooks": [dl_progress_hook],
         'socket_timeout': 30,
         'retries': 10,
