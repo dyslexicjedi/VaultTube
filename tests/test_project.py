@@ -2110,6 +2110,32 @@ def test_page_renders(client, path, marker):
     assert b"vt-sidebar" in response.data  # every page carries the app shell
 
 
+def test_frontend_assets_are_self_hosted(client):
+    """The UI must not depend on external CDNs so the archive works offline."""
+    base = client.get("/").get_data(as_text=True)
+    assert "fonts.googleapis.com" not in base
+    assert "/static/css/theme.css" in base
+    assert "/static/fonts/inter-latin.woff2" in base
+
+    storage = client.get("/storage.html").get_data(as_text=True)
+    assert "cdn.jsdelivr.net" not in storage
+    assert "/static/js/chart.min.js" in storage
+
+    css = client.get("/static/css/theme.css").get_data(as_text=True)
+    assert "/static/fonts/inter-latin.woff2" in css
+    assert "/static/fonts/inter-latin-ext.woff2" in css
+    assert "fonts.gstatic.com" not in css
+
+    for path in (
+        "/static/fonts/inter-latin.woff2",
+        "/static/fonts/inter-latin-ext.woff2",
+        "/static/js/chart.min.js",
+    ):
+        response = client.get(path)
+        assert response.status_code == 200
+        assert len(response.data) > 0
+
+
 def test_playlists_page(client):
     response = client.get("/api/playlists/0")
     data = json.loads(response.get_data(as_text=True))

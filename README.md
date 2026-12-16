@@ -3,6 +3,14 @@
 
 VaultTube is a video archive and player application written in Python/Flask with a vanilla-JS/HTML5 frontend
 
+## Offline frontend assets
+
+The browser UI does not load assets from external CDNs. Inter (SIL Open Font
+License 1.1) is self-hosted under `app/static/fonts/` and Chart.js 4.5.0 (MIT)
+is vendored at `app/static/js/chart.min.js`; video.js is already bundled locally.
+Only outbound links (source URLs, GitHub/Docker Hub) remain, and they are not
+required for rendering or playback.
+
 ## Status: 
 [![Build Docker](https://github.com/dyslexicjedi/VaultTube/actions/workflows/docker.yml/badge.svg?branch=dev)](https://github.com/dyslexicjedi/VaultTube/actions/workflows/docker.yml)
 
