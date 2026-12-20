@@ -81,7 +81,20 @@ VaultTube/
 │       └── 0001_baseline.py # Full pre-Alembic schema + seeded collections
 ├── app/
 │   ├── main.py              # Flask entry point
-│   ├── api.py               # REST API endpoints (incl. collections, companion, jellyfin, storage, export)
+│   ├── pages.py             # Page-rendering blueprint (no prefix)
+│   ├── api/
+│   │   ├── __init__.py      # Aggregates/re-exports helpers, blueprints, and patched symbols
+│   │   ├── common.py        # Shared API helpers (parse_response, api_success/api_error, sort/content filters)
+│   │   ├── videos.py        # api_videos blueprint (getvids, video, watched, up_next, chapters, random, delete)
+│   │   ├── channels.py      # api_channels blueprint (channels, channel, creator)
+│   │   ├── collections.py   # api_collections blueprint (collections + membership)
+│   │   ├── playlists.py     # api_playlists blueprint
+│   │   ├── downloads.py     # api_downloads blueprint (download, upload, queue status/SSE, errors/retry)
+│   │   ├── subscriptions.py # api_subscriptions blueprint (subscribe/unsubscribe/sub_status)
+│   │   ├── reddit.py        # api_reddit blueprint (saved posts, watched subreddits)
+│   │   ├── media.py         # api_media blueprint (images, HLS transcode)
+│   │   ├── companion.py     # api_companion blueprint (Jellyfin library/manifest, companion state/composite)
+│   │   └── system.py        # api_system blueprint (health, checkdb, stats, storage, sources, export, cookies, search, segments)
 │   ├── backend.py           # File scanning & metadata
 │   ├── scanner.py           # Subscription scanning
 │   ├── downloader.py        # Download queue processor
