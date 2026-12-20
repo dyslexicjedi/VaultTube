@@ -2,6 +2,7 @@ import logging,os,traceback,sys, threading, signal
 from logging.handlers import TimedRotatingFileHandler
 from flask import Flask,render_template,send_file,Blueprint,request,redirect
 from api import api_bp
+from pages import pages_bp
 from sentinel_api import sentinel_bp
 from backend import backend_thread,deleted_check_thread
 from database import checkdb,get_resumable_queue_items
@@ -98,76 +99,7 @@ videos = Blueprint('videos',__name__,static_url_path='/videos',static_folder=os.
 app.register_blueprint(videos)
 app.register_blueprint(api_bp,url_prefix='/api')
 app.register_blueprint(sentinel_bp,url_prefix='/api/sentinel')
-
-#Basic Routes
-@app.route('/')
-def home():
-    return render_template('/index.html')
-
-@app.route('/browse.html')
-def browse():
-    return render_template('/browse.html')
-
-@app.route('/player.html')
-def player():
-    return render_template('/player.html')
-
-@app.route("/queue.html")
-def queue_page():
-    return render_template('/queue.html')
-
-#Old entry points for downloads/uploads; both live on the queue page now
-@app.route("/download.html")
-def download():
-    return redirect('/queue.html', code=301)
-
-@app.route("/channels.html")
-def channels():
-    return render_template("/channels.html")
-
-@app.route("/creator.html")
-def creator():
-    return render_template("/creator.html")
-
-@app.route("/search.html")
-def search():
-    return render_template("/search.html")
-
-@app.route("/playlists.html")
-def playlists():
-    return render_template("/playlists.html")
-
-@app.route("/playlist.html")
-def playlist():
-    return render_template("/playlist.html")
-
-@app.route("/collections.html")
-def collections():
-    return render_template("/collections.html")
-
-@app.route("/collection.html")
-def collection():
-    return render_template("/collection.html")
-
-@app.route("/random.html")
-def random():
-    return render_template("/random.html")
-
-@app.route("/stats.html")
-def stats():
-    return redirect('/storage.html', code=301)
-
-@app.route("/storage.html")
-def storage():
-    return render_template("/storage.html")
-
-@app.route("/observatory.html")
-def observatory():
-    return render_template("/observatory.html")
-
-@app.route("/upload.html")
-def upload():
-    return redirect('/queue.html', code=301)
+app.register_blueprint(pages_bp)
 
 def start_background_threads():
     logger.info("Starting Background Threads")
