@@ -1,208 +1,58 @@
 import mariadb,requests,json,os,threading,logging
 from difflib import SequenceMatcher
 from vault_paths import vault_relative_path
+from alembic import command as alembic_command
+from alembic.config import Config as AlembicConfig
 
 logger = logging.getLogger('database')
 
-#Perform database checks on startup
-def checkdb():
-    logger.info("Startup Database Checks")
-    try:
-        logger.info("Testing connection to database")
-        dbcheck = get_connection()
-        dbcheck.close()
-    except Exception as e:
-        logger.error("Unable to connect to database: %s"%e)
+# Revision id of the baseline migration. Existing (pre-Alembic) installs are
+# stamped at this revision before being upgraded to head.
+BASELINE_REVISION = '0001_baseline'
+_REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
-    #Create Database if doesn't exist
-    try:
-        dbcheck = get_connection()
-        dbcur = dbcheck.cursor()
-        dbcur.execute("CREATE DATABASE %s;"%(os.environ['VAULTTUBE_DBNAME']))
-        dbcur.close()
-    except Exception as e:
-        logger.debug("Database already exists")
-        pass
-    #Create Tables if doesn't exist
-    try:
-        con = get_connection()
-        cur = con.cursor()
-        #Images Table
-        cur.execute("SELECT * FROM information_schema.tables WHERE table_schema = '%s' AND table_name = 'images' LIMIT 1;"%(os.environ['VAULTTUBE_DBNAME']))
-        if(not cur.fetchone()):
-            logger.info("Images Table not created, creating...")
-            cur.execute("CREATE TABLE `images` (`id` varchar(50) NOT NULL,`image` longblob DEFAULT NULL,PRIMARY KEY (`id`)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;")
-        #Playlists
-        cur.execute("SELECT * FROM information_schema.tables WHERE table_schema = '%s' AND table_name = 'playlists' LIMIT 1;"%(os.environ['VAULTTUBE_DBNAME']))
-        if(not cur.fetchone()):
-            logger.info("Playlists Table not created, creating...")
-            cur.execute("create table playlists (`playlistId` varchar(100),`playlistName` varchar(100),`channelId` varchar(100),`json` longtext,`subscribed` int(11),PRIMARY KEY(`playlistId`)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;")
-        #Channels
-        cur.execute("SELECT * FROM information_schema.tables WHERE table_schema = '%s' AND table_name = 'channels' LIMIT 1;"%(os.environ['VAULTTUBE_DBNAME']))
-        if(not cur.fetchone()):
-            logger.info("Channels Table not created, creating...")
-            cur.execute("create table channels (`channelid` varchar(100),`channelname` varchar(100),`json` longtext,`subscribed` int(11) DEFAULT 0,PRIMARY KEY(`channelid`)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;")
-        # Any-site channels (providers/generic.py): source is the yt-dlp
-        # extractor name; source_url marks a URL subscription the scanner
-        # lists with yt-dlp. NULL source = legacy YouTube/Patreon/Reddit row,
-        # still classified by ID shape.
-        for col, ddl in (
-            ('source', "`source` varchar(100) DEFAULT NULL"),
-            ('source_url', "`source_url` varchar(2000) DEFAULT NULL"),
-            ('scan_state', "`scan_state` longtext DEFAULT NULL"),
-            ('last_scanned_at', "`last_scanned_at` datetime DEFAULT NULL"),
-        ):
-            cur.execute("SELECT COUNT(*) FROM information_schema.columns WHERE table_schema = %s AND table_name = 'channels' AND column_name = %s", (os.environ['VAULTTUBE_DBNAME'], col))
-            if cur.fetchone()[0] == 0:
-                logger.info("Adding %s column to channels table..." % col)
-                cur.execute("ALTER TABLE channels ADD COLUMN " + ddl)
-        #Pl2VID
-        cur.execute("SELECT * FROM information_schema.tables WHERE table_schema = '%s' AND table_name = 'pl2vid' LIMIT 1;"%(os.environ['VAULTTUBE_DBNAME']))
-        if(not cur.fetchone()):
-            logger.info("pl2vid Table not created, creating...")
-            cur.execute("create table pl2vid (`playlistId` varchar(100),`videoId` varchar(100),PRIMARY KEY(`playlistId`,`videoId`)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;")
-        #Videos
-        cur.execute("SELECT * FROM information_schema.tables WHERE table_schema = '%s' AND table_name = 'videos' LIMIT 1;"%(os.environ['VAULTTUBE_DBNAME']))
-        if(not cur.fetchone()):
-            logger.info("Tags Videos not created, creating...")
-            cur.execute("""CREATE TABLE `videos` (
-                `id` varchar(50) COLLATE utf8mb4_bin NOT NULL,
-                `channel_name` varchar(255) COLLATE utf8mb4_bin DEFAULT NULL,
-                `channelId` varchar(255) DEFAULT NULL,
-                `json` longtext COLLATE utf8mb4_bin DEFAULT NULL,
-                `filepath` varchar(2000) COLLATE utf8mb4_bin DEFAULT NULL,
-                `AddedAt` TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                `PublishedAt` TIMESTAMP DEFAULT NULL,
-                `watched` int(11) DEFAULT 0,
-                `timestamp` varchar(50) DEFAULT 0,
-                `length` varchar(50) DEFAULT 0,
-                `lastScanned` datetime DEFAULT CURRENT_TIMESTAMP,
-                `isDeleted` int(11) DEFAULT 0,
-                `source` varchar(100) DEFAULT 'youtube',
-                `title` varchar(2000) DEFAULT NULL,
-                `description` text DEFAULT NULL,
-                PRIMARY KEY (`id`),
-                FULLTEXT KEY `ft_search` (`title`, `description`)
-                ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
-                        """)
-        # Migrations for existing videos table
-        # Add description column if missing
-        cur.execute("SELECT COUNT(*) FROM information_schema.columns WHERE table_schema = %s AND table_name = 'videos' AND column_name = 'description'", (os.environ['VAULTTUBE_DBNAME'],))
-        if cur.fetchone()[0] == 0:
-            logger.info("Adding description column to videos table...")
-            cur.execute("ALTER TABLE videos ADD COLUMN `description` text DEFAULT NULL;")
-        # Add FULLTEXT index if missing
-        cur.execute("SELECT COUNT(*) FROM information_schema.statistics WHERE table_schema = %s AND table_name = 'videos' AND index_name = 'ft_search'", (os.environ['VAULTTUBE_DBNAME'],))
-        if cur.fetchone()[0] == 0:
-            logger.info("Adding FULLTEXT index ft_search to videos table...")
-            cur.execute("ALTER TABLE videos ADD FULLTEXT KEY `ft_search` (`title`, `description`);")
-        # Backfill description from json blob for existing YouTube records
-        cur.execute("UPDATE videos SET description = JSON_UNQUOTE(JSON_EXTRACT(json, '$.items[0].snippet.description')) WHERE description IS NULL AND source = 'youtube' AND JSON_VALID(json) AND JSON_EXTRACT(json, '$.items[0].snippet.description') IS NOT NULL;")
-        # Codec/container metadata for direct-play vs transcode routing
-        cur.execute("SELECT COUNT(*) FROM information_schema.columns WHERE table_schema = %s AND table_name = 'videos' AND column_name = 'vcodec'", (os.environ['VAULTTUBE_DBNAME'],))
-        if cur.fetchone()[0] == 0:
-            logger.info("Adding vcodec column to videos table...")
-            cur.execute("ALTER TABLE videos ADD COLUMN `vcodec` varchar(50) DEFAULT NULL;")
-        cur.execute("SELECT COUNT(*) FROM information_schema.columns WHERE table_schema = %s AND table_name = 'videos' AND column_name = 'acodec'", (os.environ['VAULTTUBE_DBNAME'],))
-        if cur.fetchone()[0] == 0:
-            logger.info("Adding acodec column to videos table...")
-            cur.execute("ALTER TABLE videos ADD COLUMN `acodec` varchar(50) DEFAULT NULL;")
-        cur.execute("SELECT COUNT(*) FROM information_schema.columns WHERE table_schema = %s AND table_name = 'videos' AND column_name = 'container'", (os.environ['VAULTTUBE_DBNAME'],))
-        if cur.fetchone()[0] == 0:
-            logger.info("Adding container column to videos table...")
-            cur.execute("ALTER TABLE videos ADD COLUMN `container` varchar(50) DEFAULT NULL;")
-        # File size in bytes; backfilled lazily during vault scans, set on
-        # insert for new downloads/uploads. NULL = not yet measured.
-        cur.execute("SELECT COUNT(*) FROM information_schema.columns WHERE table_schema = %s AND table_name = 'videos' AND column_name = 'filesize'", (os.environ['VAULTTUBE_DBNAME'],))
-        if cur.fetchone()[0] == 0:
-            logger.info("Adding filesize column to videos table...")
-            cur.execute("ALTER TABLE videos ADD COLUMN `filesize` bigint DEFAULT NULL;")
-        # Add indexes for advanced filtering
-        cur.execute("SELECT COUNT(*) FROM information_schema.statistics WHERE table_schema = %s AND table_name = 'videos' AND index_name = 'idx_channelId'", (os.environ['VAULTTUBE_DBNAME'],))
-        if cur.fetchone()[0] == 0:
-            logger.info("Adding index idx_channelId to videos table...")
-            cur.execute("ALTER TABLE videos ADD INDEX `idx_channelId` (`channelId`);")
-        cur.execute("SELECT COUNT(*) FROM information_schema.statistics WHERE table_schema = %s AND table_name = 'videos' AND index_name = 'idx_PublishedAt'", (os.environ['VAULTTUBE_DBNAME'],))
-        if cur.fetchone()[0] == 0:
-            logger.info("Adding index idx_PublishedAt to videos table...")
-            cur.execute("ALTER TABLE videos ADD INDEX `idx_PublishedAt` (`PublishedAt`);")
-        cur.execute("SELECT COUNT(*) FROM information_schema.statistics WHERE table_schema = %s AND table_name = 'videos' AND index_name = 'idx_AddedAt'", (os.environ['VAULTTUBE_DBNAME'],))
-        if cur.fetchone()[0] == 0:
-            logger.info("Adding index idx_AddedAt to videos table...")
-            cur.execute("ALTER TABLE videos ADD INDEX `idx_AddedAt` (`AddedAt`);")
-        # One durable Jellyfin companion pairing per VaultTube reaction.
-        # Composite HLS session IDs are intentionally not stored: they are
-        # transient cache keys and are recreated from this canonical state.
-        cur.execute(
-            "SELECT * FROM information_schema.tables WHERE table_schema = %s "
-            "AND table_name = 'companion_links' LIMIT 1",
-            (os.environ['VAULTTUBE_DBNAME'],),
-        )
-        if not cur.fetchone():
-            logger.info("Companion links table not created, creating...")
-            cur.execute("""CREATE TABLE `companion_links` (
-                `reaction_id` varchar(50) COLLATE utf8mb4_bin NOT NULL,
-                `server_profile_id` varchar(100) NOT NULL DEFAULT 'default',
-                `jellyfin_item_id` varchar(128) NOT NULL,
-                `sync_offset` double NOT NULL DEFAULT 0,
-                `reaction_position` double NOT NULL DEFAULT 0,
-                `synced` tinyint(1) NOT NULL DEFAULT 0,
-                `created_at` timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP,
-                `updated_at` timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
-                PRIMARY KEY (`reaction_id`),
-                CONSTRAINT `fk_companion_reaction` FOREIGN KEY (`reaction_id`)
-                    REFERENCES `videos` (`id`) ON DELETE CASCADE
-            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;""")
-        # User-created local collections (Watch Later / Favorites are seeded
-        # system rows). Mirrors pl2vid but with FKs so deletes cascade.
-        cur.execute("SELECT * FROM information_schema.tables WHERE table_schema = %s AND table_name = 'collections' LIMIT 1", (os.environ['VAULTTUBE_DBNAME'],))
-        if not cur.fetchone():
-            logger.info("Collections table not created, creating...")
-            cur.execute("""CREATE TABLE `collections` (
-                `id` int NOT NULL AUTO_INCREMENT,
-                `name` varchar(200) COLLATE utf8mb4_bin NOT NULL,
-                `is_system` tinyint(1) NOT NULL DEFAULT 0,
-                `sort_key` varchar(20) NOT NULL DEFAULT 'added_desc',
-                `created_at` timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP,
-                PRIMARY KEY (`id`),
-                UNIQUE KEY `uq_collection_name` (`name`)
-            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;""")
-        cur.execute("SELECT * FROM information_schema.tables WHERE table_schema = %s AND table_name = 'collection2vid' LIMIT 1", (os.environ['VAULTTUBE_DBNAME'],))
-        if not cur.fetchone():
-            logger.info("Collection2vid table not created, creating...")
-            cur.execute("""CREATE TABLE `collection2vid` (
-                `collection_id` int NOT NULL,
-                `video_id` varchar(50) COLLATE utf8mb4_bin NOT NULL,
-                `position` int NOT NULL DEFAULT 0,
-                `added_at` timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP,
-                PRIMARY KEY (`collection_id`, `video_id`),
-                KEY `idx_c2v_video` (`video_id`),
-                CONSTRAINT `fk_c2v_collection` FOREIGN KEY (`collection_id`)
-                    REFERENCES `collections` (`id`) ON DELETE CASCADE,
-                CONSTRAINT `fk_c2v_video` FOREIGN KEY (`video_id`)
-                    REFERENCES `videos` (`id`) ON DELETE CASCADE
-            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;""")
-        # Seed the pinned system collections (no-op if they already exist)
+
+def _alembic_config():
+    """Alembic config resolved relative to the repo root (not process cwd),
+    so it works from the Docker image (/app) and from tests."""
+    cfg = AlembicConfig(os.path.join(_REPO_ROOT, 'alembic.ini'))
+    cfg.set_main_option('script_location', os.path.join(_REPO_ROOT, 'migrations'))
+    # checkdb() runs after the app has configured its root logging handlers.
+    cfg.attributes['configure_logger'] = False
+    return cfg
+
+
+def _table_exists(cur, table_name):
+    cur.execute("SHOW TABLES LIKE %s", (table_name,))
+    return cur.fetchone() is not None
+
+
+def _column_exists(cur, table_name, column_name):
+    cur.execute("SHOW COLUMNS FROM `%s` LIKE %%s" % table_name, (column_name,))
+    return cur.fetchone() is not None
+
+
+def _migrate_legacy_data(cur):
+    """Idempotent data repairs that used to run alongside the ad-hoc schema
+    blocks in checkdb(). Schema changes now live in migrations/; these only
+    move/backfill existing rows and are no-ops on a fresh database."""
+    if not _table_exists(cur, 'videos'):
+        return
+    # Seed the pinned system collections (INSERT IGNORE semantics)
+    if _table_exists(cur, 'collections'):
         cur.execute(
             "INSERT IGNORE INTO collections (id, name, is_system) "
             "VALUES (1, 'Watch Later', 1), (2, 'Favorites', 1)"
         )
-        #Ignore
-        cur.execute("SELECT * FROM information_schema.tables WHERE table_schema = '%s' AND table_name = 'IgnoreVid' LIMIT 1;"%(os.environ['VAULTTUBE_DBNAME']))
-        if(not cur.fetchone()):
-            logger.info("IgnoreVid Table not created, creating...")
-            cur.execute("create table IgnoreVid (`id` varchar(50) COLLATE utf8mb4_bin NOT NULL,PRIMARY KEY (`id`)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;")
-        # Rename legacy `youtuber` column to `channel_name`. The name is
-        # YouTube-specific and doesn't fit Patreon/Reddit content. Guarded so
-        # it runs once on existing databases and is a no-op on fresh installs
-        # (where CREATE TABLE already uses the new name). Must run before the
-        # tombstone block below so both see a consistent column name.
-        cur.execute("SELECT COUNT(*) FROM information_schema.columns WHERE table_schema = %s AND table_name = 'videos' AND column_name = 'youtuber'", (os.environ['VAULTTUBE_DBNAME'],))
-        if cur.fetchone()[0] > 0:
-            logger.info("Renaming videos.youtuber column to channel_name...")
-            cur.execute("ALTER TABLE videos RENAME COLUMN `youtuber` TO `channel_name`")
-        # Migrate legacy not-found tombstones (channel_name='404' placeholder rows)
-        # into IgnoreVid; the videos table holds only real content
+    # Backfill description from json blob for existing YouTube records
+    if all(_column_exists(cur, 'videos', c)
+           for c in ('description', 'json', 'source')):
+        cur.execute("UPDATE videos SET description = JSON_UNQUOTE(JSON_EXTRACT(json, '$.items[0].snippet.description')) WHERE description IS NULL AND source = 'youtube' AND JSON_VALID(json) AND JSON_EXTRACT(json, '$.items[0].snippet.description') IS NOT NULL;")
+    # Migrate legacy not-found tombstones (channel_name='404' placeholder rows)
+    # into IgnoreVid; the videos table holds only real content
+    if (_column_exists(cur, 'videos', 'channel_name')
+            and _table_exists(cur, 'IgnoreVid')
+            and _table_exists(cur, 'images')):
         cur.execute("SELECT COUNT(*) FROM videos WHERE channel_name='404'")
         tombstones = cur.fetchone()[0]
         if tombstones:
@@ -210,376 +60,13 @@ def checkdb():
             cur.execute("INSERT IGNORE INTO IgnoreVid(id) SELECT id FROM videos WHERE channel_name='404'")
             cur.execute("DELETE images FROM images JOIN videos ON images.id = videos.id WHERE videos.channel_name='404'")
             cur.execute("DELETE FROM videos WHERE channel_name='404'")
-        #Queue
-        cur.execute("SELECT * FROM information_schema.tables WHERE table_schema = '%s' AND table_name = 'queue' LIMIT 1;"%(os.environ['VAULTTUBE_DBNAME']))
-        if(not cur.fetchone()):
-            logger.info("Queue Table not created, creating...")
-            cur.execute("""CREATE TABLE `queue` (
-                `id` int(11) NOT NULL AUTO_INCREMENT,
-                `url` varchar(500) NOT NULL,
-                `source` varchar(50) DEFAULT 'youtube',
-                `channel_id` varchar(100) DEFAULT '',
-                `unsave` tinyint(1) DEFAULT 0,
-                `status` varchar(20) DEFAULT 'pending',
-                `attempts` int(11) DEFAULT 0,
-                `last_error` text DEFAULT NULL,
-                `created_at` timestamp DEFAULT CURRENT_TIMESTAMP,
-                `updated_at` timestamp DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
-                PRIMARY KEY (`id`),
-                INDEX `idx_status` (`status`)
-            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;""")
-        queue_columns = {
-            'priority': "int NOT NULL DEFAULT 0",
-            'origin': "varchar(30) NOT NULL DEFAULT 'ordinary'",
-            'rescue_session_id': "char(36) DEFAULT NULL",
-            'target_item_id': "varchar(255) COLLATE utf8mb4_bin DEFAULT NULL",
-        }
-        for column, definition in queue_columns.items():
-            cur.execute(
-                "SELECT COUNT(*) FROM information_schema.columns "
-                "WHERE table_schema=%s AND table_name='queue' AND column_name=%s",
-                (os.environ['VAULTTUBE_DBNAME'], column),
-            )
-            if cur.fetchone()[0] == 0:
-                cur.execute(
-                    "ALTER TABLE queue ADD COLUMN `%s` %s" % (column, definition)
-                )
-        cur.execute(
-            "SELECT COUNT(*) FROM information_schema.statistics "
-            "WHERE table_schema=%s AND table_name='queue' "
-            "AND index_name='idx_queue_priority'",
-            (os.environ['VAULTTUBE_DBNAME'],),
-        )
-        if cur.fetchone()[0] == 0:
-            cur.execute(
-                "ALTER TABLE queue ADD INDEX `idx_queue_priority` "
-                "(`status`,`priority`,`id`)"
-            )
-        #Download Errors
-        cur.execute("SELECT * FROM information_schema.tables WHERE table_schema = '%s' AND table_name = 'download_errors' LIMIT 1;"%(os.environ['VAULTTUBE_DBNAME']))
-        if(not cur.fetchone()):
-            logger.info("Download Errors Table not created, creating...")
-            cur.execute("""CREATE TABLE `download_errors` (
-                `id` int(11) NOT NULL AUTO_INCREMENT,
-                `url` varchar(500) DEFAULT NULL,
-                `error_type` varchar(50) DEFAULT NULL,
-                `error_message` text DEFAULT NULL,
-                `created_at` timestamp DEFAULT CURRENT_TIMESTAMP,
-                PRIMARY KEY (`id`)
-            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;""")
-            logger.info("Download Errors table created")
-        # Sentinel Phase 1: durable scan evidence, current availability state,
-        # and an append-only event ledger.
-        cur.execute("SELECT * FROM information_schema.tables WHERE table_schema = %s AND table_name = 'sentinel_scan_runs' LIMIT 1;", (os.environ['VAULTTUBE_DBNAME'],))
-        if not cur.fetchone():
-            logger.info("Sentinel scan runs table not created, creating...")
-            cur.execute("""CREATE TABLE `sentinel_scan_runs` (
-                `id` bigint NOT NULL AUTO_INCREMENT,
-                `provider` varchar(50) NOT NULL,
-                `scan_type` varchar(50) NOT NULL,
-                `source_type` varchar(50) NOT NULL,
-                `source_id` varchar(255) NOT NULL,
-                `status` varchar(20) NOT NULL DEFAULT 'running',
-                `started_at` timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP,
-                `completed_at` timestamp NULL DEFAULT NULL,
-                `items_seen` int NOT NULL DEFAULT 0,
-                `requests_made` int NOT NULL DEFAULT 0,
-                `error_message` text DEFAULT NULL,
-                PRIMARY KEY (`id`),
-                INDEX `idx_sentinel_scan_status` (`status`),
-                INDEX `idx_sentinel_scan_source` (`provider`,`source_type`,`source_id`)
-            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;""")
-        cur.execute("SELECT * FROM information_schema.tables WHERE table_schema = %s AND table_name = 'sentinel_video_state' LIMIT 1;", (os.environ['VAULTTUBE_DBNAME'],))
-        if not cur.fetchone():
-            logger.info("Sentinel video state table not created, creating...")
-            cur.execute("""CREATE TABLE `sentinel_video_state` (
-                `video_id` varchar(50) COLLATE utf8mb4_bin NOT NULL,
-                `provider` varchar(50) NOT NULL DEFAULT 'youtube',
-                `state` varchar(40) NOT NULL DEFAULT 'available',
-                `consecutive_negative_checks` int NOT NULL DEFAULT 0,
-                `last_scan_id` bigint DEFAULT NULL,
-                `last_checked_at` timestamp NULL DEFAULT NULL,
-                `last_positive_at` timestamp NULL DEFAULT NULL,
-                `last_negative_at` timestamp NULL DEFAULT NULL,
-                PRIMARY KEY (`video_id`),
-                INDEX `idx_sentinel_video_state` (`state`),
-                CONSTRAINT `fk_sentinel_state_scan` FOREIGN KEY (`last_scan_id`)
-                    REFERENCES `sentinel_scan_runs` (`id`) ON DELETE SET NULL
-            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;""")
-        cur.execute("SELECT * FROM information_schema.tables WHERE table_schema = %s AND table_name = 'sentinel_events' LIMIT 1;", (os.environ['VAULTTUBE_DBNAME'],))
-        if not cur.fetchone():
-            logger.info("Sentinel events table not created, creating...")
-            cur.execute("""CREATE TABLE `sentinel_events` (
-                `id` bigint NOT NULL AUTO_INCREMENT,
-                `provider` varchar(50) NOT NULL,
-                `entity_type` varchar(50) NOT NULL,
-                `entity_id` varchar(255) COLLATE utf8mb4_bin NOT NULL,
-                `event_type` varchar(80) NOT NULL,
-                `from_state` varchar(40) DEFAULT NULL,
-                `to_state` varchar(40) DEFAULT NULL,
-                `observed_at` timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP,
-                `scan_run_id` bigint DEFAULT NULL,
-                `evidence_json` longtext DEFAULT NULL,
-                `dedupe_key` varchar(255) COLLATE utf8mb4_bin NOT NULL,
-                PRIMARY KEY (`id`),
-                UNIQUE KEY `uq_sentinel_event_dedupe` (`dedupe_key`),
-                INDEX `idx_sentinel_event_entity` (`provider`,`entity_type`,`entity_id`),
-                INDEX `idx_sentinel_event_observed` (`observed_at`),
-                CONSTRAINT `fk_sentinel_event_scan` FOREIGN KEY (`scan_run_id`)
-                    REFERENCES `sentinel_scan_runs` (`id`) ON DELETE SET NULL
-            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;""")
-        # Phase 3 inventory events must retain their source even when the
-        # remote video has never been downloaded into videos.
-        for column, definition in [
-            ('source_type', "varchar(50) DEFAULT NULL"),
-            ('source_id', "varchar(255) DEFAULT NULL"),
-        ]:
-            cur.execute(
-                "SELECT COUNT(*) FROM information_schema.columns "
-                "WHERE table_schema=%s AND table_name='sentinel_events' "
-                "AND column_name=%s",
-                (os.environ['VAULTTUBE_DBNAME'], column),
-            )
-            if cur.fetchone()[0] == 0:
-                cur.execute(
-                    "ALTER TABLE sentinel_events ADD COLUMN `%s` %s" %
-                    (column, definition)
-                )
-        cur.execute(
-            "SELECT COUNT(*) FROM information_schema.statistics "
-            "WHERE table_schema=%s AND table_name='sentinel_events' "
-            "AND index_name='idx_sentinel_event_source'",
-            (os.environ['VAULTTUBE_DBNAME'],),
-        )
-        if cur.fetchone()[0] == 0:
-            cur.execute(
-                "ALTER TABLE sentinel_events ADD INDEX "
-                "`idx_sentinel_event_source` (`provider`,`source_type`,`source_id`)"
-            )
-        cur.execute(
-            "UPDATE sentinel_events e JOIN videos v ON v.id=e.entity_id "
-            "SET e.source_type='channel', e.source_id=v.channelId "
-            "WHERE e.source_id IS NULL AND v.channelId IS NOT NULL"
-        )
-        cur.execute("SELECT * FROM information_schema.tables WHERE table_schema=%s AND table_name='sentinel_inventory_runs' LIMIT 1", (os.environ['VAULTTUBE_DBNAME'],))
-        if not cur.fetchone():
-            logger.info("Sentinel inventory runs table not created, creating...")
-            cur.execute("""CREATE TABLE `sentinel_inventory_runs` (
-                `id` bigint NOT NULL AUTO_INCREMENT,
-                `provider` varchar(50) NOT NULL DEFAULT 'youtube',
-                `source_type` varchar(50) NOT NULL,
-                `source_id` varchar(255) NOT NULL,
-                `remote_collection_id` varchar(255) NOT NULL,
-                `status` varchar(20) NOT NULL DEFAULT 'running',
-                `continuation_token` varchar(500) DEFAULT NULL,
-                `continuation_history_json` longtext DEFAULT NULL,
-                `pages_fetched` int NOT NULL DEFAULT 0,
-                `items_seen` int NOT NULL DEFAULT 0,
-                `requests_made` int NOT NULL DEFAULT 0,
-                `started_at` timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP,
-                `updated_at` timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
-                `completed_at` timestamp NULL DEFAULT NULL,
-                `error_message` text DEFAULT NULL,
-                `failure_class` varchar(40) DEFAULT NULL,
-                PRIMARY KEY (`id`),
-                INDEX `idx_inventory_run_source` (`provider`,`source_type`,`source_id`,`status`),
-                INDEX `idx_inventory_run_completed` (`completed_at`)
-            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;""")
-        cur.execute(
-            "SELECT COUNT(*) FROM information_schema.columns "
-            "WHERE table_schema=%s AND table_name='sentinel_inventory_runs' "
-            "AND column_name='failure_class'",
-            (os.environ['VAULTTUBE_DBNAME'],),
-        )
-        if cur.fetchone()[0] == 0:
-            cur.execute(
-                "ALTER TABLE sentinel_inventory_runs ADD COLUMN "
-                "`failure_class` varchar(40) DEFAULT NULL"
-            )
-        cur.execute("SELECT * FROM information_schema.tables WHERE table_schema=%s AND table_name='sentinel_inventory' LIMIT 1", (os.environ['VAULTTUBE_DBNAME'],))
-        if not cur.fetchone():
-            logger.info("Sentinel inventory table not created, creating...")
-            cur.execute("""CREATE TABLE `sentinel_inventory` (
-                `scan_run_id` bigint NOT NULL,
-                `provider` varchar(50) NOT NULL DEFAULT 'youtube',
-                `source_type` varchar(50) NOT NULL,
-                `source_id` varchar(255) NOT NULL,
-                `entity_id` varchar(255) COLLATE utf8mb4_bin NOT NULL,
-                `position` int DEFAULT NULL,
-                `remote_published_at` timestamp NULL DEFAULT NULL,
-                `observed_at` timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP,
-                PRIMARY KEY (`scan_run_id`,`entity_id`),
-                INDEX `idx_inventory_source_entity` (`provider`,`source_type`,`source_id`,`entity_id`),
-                CONSTRAINT `fk_inventory_run` FOREIGN KEY (`scan_run_id`)
-                    REFERENCES `sentinel_inventory_runs` (`id`) ON DELETE CASCADE
-            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;""")
-        cur.execute(
-            "SELECT COUNT(*) FROM information_schema.columns "
-            "WHERE table_schema=%s AND table_name='sentinel_inventory' "
-            "AND column_name='remote_published_at'",
-            (os.environ['VAULTTUBE_DBNAME'],),
-        )
-        if cur.fetchone()[0] == 0:
-            cur.execute(
-                "ALTER TABLE sentinel_inventory ADD COLUMN "
-                "`remote_published_at` timestamp NULL DEFAULT NULL"
-            )
-        cur.execute("SELECT * FROM information_schema.tables WHERE table_schema=%s AND table_name='sentinel_archaeology_candidates' LIMIT 1", (os.environ['VAULTTUBE_DBNAME'],))
-        if not cur.fetchone():
-            logger.info("Sentinel archaeology candidates table not created, creating...")
-            cur.execute("""CREATE TABLE `sentinel_archaeology_candidates` (
-                `provider` varchar(50) NOT NULL DEFAULT 'youtube',
-                `source_type` varchar(50) NOT NULL DEFAULT 'channel',
-                `source_id` varchar(255) NOT NULL,
-                `entity_id` varchar(255) COLLATE utf8mb4_bin NOT NULL,
-                `evidence_source` varchar(50) NOT NULL DEFAULT 'filmot',
-                `evidence_filename` varchar(255) DEFAULT NULL,
-                `wayback_status` varchar(30) NOT NULL DEFAULT 'unsearched',
-                `wayback_checked_at` timestamp NULL DEFAULT NULL,
-                `wayback_capture_url` varchar(2000) DEFAULT NULL,
-                `wayback_capture_timestamp` varchar(14) DEFAULT NULL,
-                `wayback_media_url` text DEFAULT NULL,
-                `wayback_metadata_json` longtext DEFAULT NULL,
-                `metadata_imported_at` timestamp NULL DEFAULT NULL,
-                `recovered_at` timestamp NULL DEFAULT NULL,
-                `first_discovered_at` timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP,
-                `last_observed_at` timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP,
-                PRIMARY KEY (`provider`,`source_type`,`source_id`,`entity_id`),
-                INDEX `idx_archaeology_entity` (`provider`,`entity_id`)
-            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;""")
-        archaeology_columns = {
-            'wayback_status': "varchar(30) NOT NULL DEFAULT 'unsearched'",
-            'wayback_checked_at': "timestamp NULL DEFAULT NULL",
-            'wayback_capture_url': "varchar(2000) DEFAULT NULL",
-            'wayback_capture_timestamp': "varchar(14) DEFAULT NULL",
-            'wayback_media_url': "text DEFAULT NULL",
-            'wayback_metadata_json': "longtext DEFAULT NULL",
-            'metadata_imported_at': "timestamp NULL DEFAULT NULL",
-            'recovered_at': "timestamp NULL DEFAULT NULL",
-        }
-        for column, definition in archaeology_columns.items():
-            cur.execute(
-                "SELECT COUNT(*) FROM information_schema.columns "
-                "WHERE table_schema=%s AND table_name="
-                "'sentinel_archaeology_candidates' AND column_name=%s",
-                (os.environ['VAULTTUBE_DBNAME'], column),
-            )
-            if cur.fetchone()[0] == 0:
-                cur.execute(
-                    "ALTER TABLE sentinel_archaeology_candidates "
-                    "ADD COLUMN `%s` %s" % (column, definition)
-                )
-        cur.execute("SELECT * FROM information_schema.tables WHERE table_schema=%s AND table_name='sentinel_sources' LIMIT 1", (os.environ['VAULTTUBE_DBNAME'],))
-        if not cur.fetchone():
-            logger.info("Sentinel sources table not created, creating...")
-            cur.execute("""CREATE TABLE `sentinel_sources` (
-                `provider` varchar(50) NOT NULL DEFAULT 'youtube',
-                `source_type` varchar(50) NOT NULL,
-                `source_id` varchar(255) NOT NULL,
-                `availability_state` varchar(40) NOT NULL DEFAULT 'unknown',
-                `consecutive_terminal_checks` int NOT NULL DEFAULT 0,
-                `last_observation_scan_id` bigint DEFAULT NULL,
-                `last_observed_at` timestamp NULL DEFAULT NULL,
-                `risk_score` int NOT NULL DEFAULT 0,
-                `risk_level` varchar(20) NOT NULL DEFAULT 'low',
-                `risk_reasons_json` longtext DEFAULT NULL,
-                `risk_facts_json` longtext DEFAULT NULL,
-                `risk_calculated_at` timestamp NULL DEFAULT NULL,
-                PRIMARY KEY (`provider`,`source_type`,`source_id`),
-                INDEX `idx_sentinel_source_risk` (`risk_score`,`risk_level`),
-                CONSTRAINT `fk_sentinel_source_observation_scan`
-                    FOREIGN KEY (`last_observation_scan_id`)
-                    REFERENCES `sentinel_scan_runs` (`id`) ON DELETE SET NULL
-            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;""")
-        cur.execute("SELECT * FROM information_schema.tables WHERE table_schema=%s AND table_name='sentinel_rescue_previews' LIMIT 1", (os.environ['VAULTTUBE_DBNAME'],))
-        if not cur.fetchone():
-            logger.info("Sentinel rescue previews table not created, creating...")
-            cur.execute("""CREATE TABLE `sentinel_rescue_previews` (
-                `id` char(36) NOT NULL,
-                `provider` varchar(50) NOT NULL DEFAULT 'youtube',
-                `source_type` varchar(50) NOT NULL,
-                `source_id` varchar(255) NOT NULL,
-                `inventory_run_id` bigint NOT NULL,
-                `request_json` longtext NOT NULL,
-                `summary_json` longtext NOT NULL,
-                `created_at` timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP,
-                PRIMARY KEY (`id`),
-                INDEX `idx_rescue_preview_source` (`provider`,`source_type`,`source_id`,`created_at`),
-                CONSTRAINT `fk_rescue_preview_inventory_run`
-                    FOREIGN KEY (`inventory_run_id`)
-                    REFERENCES `sentinel_inventory_runs` (`id`) ON DELETE CASCADE
-            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;""")
-        cur.execute("SELECT * FROM information_schema.tables WHERE table_schema=%s AND table_name='sentinel_rescue_preview_items' LIMIT 1", (os.environ['VAULTTUBE_DBNAME'],))
-        if not cur.fetchone():
-            logger.info("Sentinel rescue preview items table not created, creating...")
-            cur.execute("""CREATE TABLE `sentinel_rescue_preview_items` (
-                `preview_id` char(36) NOT NULL,
-                `entity_id` varchar(255) COLLATE utf8mb4_bin NOT NULL,
-                `rank_order` int NOT NULL,
-                `remote_published_at` timestamp NULL DEFAULT NULL,
-                `estimated_duration_seconds` int DEFAULT NULL,
-                `estimated_bytes_low` bigint NOT NULL,
-                `estimated_bytes_high` bigint NOT NULL,
-                `estimate_basis` varchar(80) NOT NULL,
-                PRIMARY KEY (`preview_id`,`entity_id`),
-                INDEX `idx_rescue_preview_rank` (`preview_id`,`rank_order`),
-                CONSTRAINT `fk_rescue_preview_item_preview`
-                    FOREIGN KEY (`preview_id`)
-                    REFERENCES `sentinel_rescue_previews` (`id`) ON DELETE CASCADE
-            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;""")
-        cur.execute("SELECT * FROM information_schema.tables WHERE table_schema=%s AND table_name='rescue_sessions' LIMIT 1", (os.environ['VAULTTUBE_DBNAME'],))
-        if not cur.fetchone():
-            logger.info("Sentinel rescue sessions table not created, creating...")
-            cur.execute("""CREATE TABLE `rescue_sessions` (
-                `id` char(36) NOT NULL,
-                `preview_id` char(36) NOT NULL,
-                `provider` varchar(50) NOT NULL DEFAULT 'youtube',
-                `source_type` varchar(50) NOT NULL,
-                `source_id` varchar(255) NOT NULL,
-                `status` varchar(20) NOT NULL DEFAULT 'active',
-                `max_videos` int NOT NULL,
-                `max_bytes` bigint DEFAULT NULL,
-                `selected_count` int NOT NULL,
-                `estimated_bytes_low` bigint NOT NULL,
-                `estimated_bytes_high` bigint NOT NULL,
-                `download_delay_seconds` int NOT NULL DEFAULT 30,
-                `stop_failure_threshold` int NOT NULL DEFAULT 3,
-                `consecutive_blocking_failures` int NOT NULL DEFAULT 0,
-                `created_at` timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP,
-                `started_at` timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP,
-                `updated_at` timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
-                `completed_at` timestamp NULL DEFAULT NULL,
-                PRIMARY KEY (`id`),
-                UNIQUE KEY `uq_rescue_session_preview` (`preview_id`),
-                INDEX `idx_rescue_session_status` (`status`,`created_at`),
-                CONSTRAINT `fk_rescue_session_preview` FOREIGN KEY (`preview_id`)
-                    REFERENCES `sentinel_rescue_previews` (`id`) ON DELETE RESTRICT
-            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;""")
-        cur.execute("SELECT * FROM information_schema.tables WHERE table_schema=%s AND table_name='rescue_items' LIMIT 1", (os.environ['VAULTTUBE_DBNAME'],))
-        if not cur.fetchone():
-            logger.info("Sentinel rescue items table not created, creating...")
-            cur.execute("""CREATE TABLE `rescue_items` (
-                `session_id` char(36) NOT NULL,
-                `entity_id` varchar(255) COLLATE utf8mb4_bin NOT NULL,
-                `rank_order` int NOT NULL,
-                `queue_id` int DEFAULT NULL,
-                `status` varchar(20) NOT NULL DEFAULT 'pending',
-                `estimated_bytes_low` bigint NOT NULL,
-                `estimated_bytes_high` bigint NOT NULL,
-                `last_error` text DEFAULT NULL,
-                `created_at` timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP,
-                `updated_at` timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
-                PRIMARY KEY (`session_id`,`entity_id`),
-                INDEX `idx_rescue_item_status` (`session_id`,`status`,`rank_order`),
-                INDEX `idx_rescue_item_queue` (`queue_id`),
-                CONSTRAINT `fk_rescue_item_session` FOREIGN KEY (`session_id`)
-                    REFERENCES `rescue_sessions` (`id`) ON DELETE CASCADE,
-                CONSTRAINT `fk_rescue_item_queue` FOREIGN KEY (`queue_id`)
-                    REFERENCES `queue` (`id`) ON DELETE SET NULL
-            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;""")
-        # Import only legacy unavailable rows. Available rows are initialized
-        # lazily on their next successful check. The evidence explicitly says
-        # that observed_at is the import time, not the disappearance time.
+    # Import only legacy unavailable rows. Available rows are initialized
+    # lazily on their next successful check. The evidence explicitly says
+    # that observed_at is the import time, not the disappearance time.
+    legacy_cols = ('id', 'lastScanned', 'channelId', 'source', 'isDeleted')
+    if (all(_column_exists(cur, 'videos', c) for c in legacy_cols)
+            and _table_exists(cur, 'sentinel_video_state')
+            and _table_exists(cur, 'sentinel_events')):
         cur.execute("""INSERT IGNORE INTO sentinel_video_state
             (video_id, provider, state, consecutive_negative_checks,
              last_checked_at, last_negative_at)
@@ -594,54 +81,61 @@ def checkdb():
                    CONCAT('imported:youtube:video:', id, ':unavailable'),
                    'channel', channelId
             FROM videos WHERE source='youtube' AND isDeleted=1""")
-        # SponsorBlock: cached skip segments per YouTube video, fetched lazily
-        # on first play (see sponsorblock.py). Kept for good so skips survive
-        # the video (or its segments) disappearing upstream.
-        cur.execute("SELECT * FROM information_schema.tables WHERE table_schema = %s AND table_name = 'sponsorblock_fetch' LIMIT 1", (os.environ['VAULTTUBE_DBNAME'],))
-        if not cur.fetchone():
-            logger.info("SponsorBlock fetch table not created, creating...")
-            cur.execute("""CREATE TABLE `sponsorblock_fetch` (
-                `video_id` varchar(50) COLLATE utf8mb4_bin NOT NULL,
-                `status` varchar(10) NOT NULL,
-                `fetched_at` timestamp NULL DEFAULT NULL,
-                `attempted_at` timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP,
-                PRIMARY KEY (`video_id`),
-                CONSTRAINT `fk_sbfetch_video` FOREIGN KEY (`video_id`)
-                    REFERENCES `videos` (`id`) ON DELETE CASCADE
-            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;""")
-        cur.execute("SELECT * FROM information_schema.tables WHERE table_schema = %s AND table_name = 'skip_segments' LIMIT 1", (os.environ['VAULTTUBE_DBNAME'],))
-        if not cur.fetchone():
-            logger.info("Skip segments table not created, creating...")
-            cur.execute("""CREATE TABLE `skip_segments` (
-                `video_id` varchar(50) COLLATE utf8mb4_bin NOT NULL,
-                `uuid` varchar(80) COLLATE utf8mb4_bin NOT NULL,
-                `category` varchar(40) NOT NULL,
-                `action_type` varchar(20) NOT NULL,
-                `start_s` double NOT NULL,
-                `end_s` double NOT NULL,
-                `votes` int NOT NULL DEFAULT 0,
-                `description` varchar(500) DEFAULT NULL,
-                PRIMARY KEY (`video_id`, `uuid`),
-                CONSTRAINT `fk_skipseg_video` FOREIGN KEY (`video_id`)
-                    REFERENCES `videos` (`id`) ON DELETE CASCADE
-            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;""")
-        # Watched subreddits: the scanner queues new posts from each through
-        # the Reddit provider. last_seen_utc is the newest post creation time
-        # already handled, so only posts after it are queued.
-        cur.execute("SELECT * FROM information_schema.tables WHERE table_schema = %s AND table_name = 'watched_subreddits' LIMIT 1", (os.environ['VAULTTUBE_DBNAME'],))
-        if not cur.fetchone():
-            logger.info("Watched subreddits table not created, creating...")
-            cur.execute("""CREATE TABLE `watched_subreddits` (
-                `name` varchar(100) NOT NULL,
-                `last_seen_utc` double DEFAULT NULL,
-                `last_scanned_at` datetime DEFAULT NULL,
-                `added_at` timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP,
-                PRIMARY KEY (`name`)
-            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;""")
+        cur.execute(
+            "UPDATE sentinel_events e JOIN videos v ON v.id=e.entity_id "
+            "SET e.source_type='channel', e.source_id=v.channelId "
+            "WHERE e.source_id IS NULL AND v.channelId IS NOT NULL"
+        )
+
+
+#Perform database checks on startup
+def checkdb():
+    logger.info("Startup Database Checks")
+    try:
+        logger.info("Testing connection to database")
+        dbcheck = get_connection()
+        if dbcheck is None:
+            raise RuntimeError("no connection returned")
+        dbcheck.close()
+    except Exception as e:
+        logger.error("Unable to connect to database: %s"%e)
+        return False
+
+    try:
+        con = get_connection()
+        cur = con.cursor()
+        has_videos = _table_exists(cur, 'videos')
+        has_alembic_version = _table_exists(cur, 'alembic_version')
         cur.close()
         con.close()
-        cleanup_old_errors(7)
-        cleanup_old_queue_rows(7)
+
+        cfg = _alembic_config()
+        if not has_videos:
+            logger.info("Fresh install detected (no videos table); running alembic upgrade head")
+            alembic_command.upgrade(cfg, 'head')
+        elif not has_alembic_version:
+            logger.info(
+                "Existing install detected (videos table without alembic_version); "
+                "stamping baseline %s then upgrading to head", BASELINE_REVISION
+            )
+            alembic_command.stamp(cfg, BASELINE_REVISION)
+            alembic_command.upgrade(cfg, 'head')
+        else:
+            alembic_command.upgrade(cfg, 'head')
+
+        con = get_connection()
+        cur = con.cursor()
+        try:
+            _migrate_legacy_data(cur)
+            has_errors_table = _table_exists(cur, 'download_errors')
+            has_queue_table = _table_exists(cur, 'queue')
+        finally:
+            cur.close()
+            con.close()
+        if has_errors_table:
+            cleanup_old_errors(7)
+        if has_queue_table:
+            cleanup_old_queue_rows(7)
         return True
     except Exception as e:
         logger.error("Failed during table create: %s",e)

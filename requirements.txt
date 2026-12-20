@@ -6,3 +6,5 @@ opencv-python-headless
 python-dotenv
 praw
 testcontainers
+alembic
+SQLAlchemy
