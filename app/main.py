@@ -1,7 +1,7 @@
 import logging,os,traceback,sys, threading, signal
 from logging.handlers import TimedRotatingFileHandler
 from flask import Flask,render_template,send_file,Blueprint,request,redirect
-from api import api_bp
+from api import API_BLUEPRINTS
 from pages import pages_bp
 from sentinel_api import sentinel_bp
 from backend import backend_thread,deleted_check_thread
@@ -97,7 +97,8 @@ videos = Blueprint('videos',__name__,static_url_path='/videos',static_folder=os.
 
 #Register with Flask
 app.register_blueprint(videos)
-app.register_blueprint(api_bp,url_prefix='/api')
+for _bp in API_BLUEPRINTS:
+    app.register_blueprint(_bp,url_prefix='/api')
 app.register_blueprint(sentinel_bp,url_prefix='/api/sentinel')
 app.register_blueprint(pages_bp)
 
