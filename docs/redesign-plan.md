@@ -50,6 +50,14 @@ schema, suite green, zero ad-hoc ALTERs left in `database.py`.
 
 ## Stage 1 — Code structure split (~2–3 days)
 
+**Status: DONE** — verified & ready to merge (branch `stage1-api-split`, 3
+commits, not yet merged to `dev`; 2026-12-22). Verification: URL map
+byte-identical before/after (104 rules), all 85 moved API functions + 17 moved
+page routes AST-identical, 365 tests pass unmodified (incl. the
+monkeypatch-on-`api` namespace contract, preserved via package-namespace
+delegation shims), real Docker image booted clean against a blank MariaDB
+container and passed all with-data API checks.
+
 **Goal:** small files with clear ownership. Pure moves only.
 
 1. Split `app/api.py` (2,244 lines, ~70 routes) into blueprints under `app/api/`:
@@ -155,6 +163,25 @@ documented; migrations are the only schema diff.
    - Videos with `isDeleted=1` appear in normal list responses unless
      `?deleted=1` is passed; the flag is only used to *include* the deleted
      view, never to exclude. Default lists should exclude deleted rows.
+5. Additional inconsistencies logged during the Stage 1 split (kept verbatim,
+   to be fixed only in Stage 4):
+   - Inconsistent error shapes: `api_up_next` returns `"[]"` on error,
+     `api_chapters`/`api_segments`/`get_download_errors_api` silently return
+     empty results, `api_creator_count` returns `{'count': 0}`,
+     `api_upload_video` returns plain-text errors, while most endpoints use
+     `api_error` JSON.
+   - `get_playlist_info` logs and implicitly returns `None` on failure; the
+     caller still passes that into `insert_playlist(plinfo)`.
+   - `sub_status` has a side effect on GET: unknown channel IDs trigger
+     `process_channel("/videos/"+value)` during a read/status request.
+   - Dead/unused code: `parse_duration_to_seconds` appears unused; some old
+     `api.py` imports unused (`is_apple_direct` etc.);
+     `_channel_description`/`_channel_thumbnail_url` take an unused
+     `channelid`; `main.py` still imports now-unused Flask helpers after the
+     pages move.
+   - Deprecated `datetime.datetime.utcnow()` in `api_export`.
+   - Fragile `getVideo` extension stripping: `if ".mp4" in id` strips at the
+     first dot, breaking for nonstandard IDs containing `.mp4`.
 
 **Don't:** version the API (single consumer — your own frontend). Don't rename
 endpoints the current templates use until Stage 5 updates them.
